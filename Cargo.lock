@@ -184,6 +184,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tbx-log"
+version = "3.0.0"
+
+[[package]]
+name = "tbx-parity"
+version = "3.0.0"
+dependencies = [
+ "tbx-http",
+ "tokio",
+]
+
+[[package]]
+name = "tbx-paths"
+version = "3.0.0"
+
+[[package]]
 name = "tokio"
 version = "1.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

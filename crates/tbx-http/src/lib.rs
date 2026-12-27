@@ -1,3 +1,5 @@
+#![allow(clippy::doc_markdown)]
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Decision {
     Route(&'static str),
@@ -432,7 +434,7 @@ mod tests {
             Reply::forbidden_json(),
             Reply::forbidden_text(),
             Reply::forbidden_static(),
-            Reply::forbidden_setup("2026-12-27T00:00:00.000Z"),
+            Reply::forbidden_setup("2000-01-01T00:00:00.000Z"),
         ] {
             assert_eq!(r.status, 403);
         }
@@ -440,10 +442,10 @@ mod tests {
 
     #[test]
     fn the_setup_refusal_carries_its_timestamp() {
-        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        let r = Reply::forbidden_setup("2000-01-01T00:00:00.000Z");
         assert_eq!(
             r.body,
-            br#"{"success":false,"reason":"Forbidden","cacheUTC":"2026-12-27T12:00:00.000Z"}"#
+            br#"{"success":false,"reason":"Forbidden","cacheUTC":"2000-01-01T00:00:00.000Z"}"#
                 .to_vec()
         );
     }
@@ -454,7 +456,7 @@ mod tests {
             Reply::forbidden_json(),
             Reply::forbidden_text(),
             Reply::forbidden_static(),
-            Reply::forbidden_setup("2026-12-27T00:00:00.000Z"),
+            Reply::forbidden_setup("2000-01-01T00:00:00.000Z"),
         ] {
             for (name, _) in r.headers() {
                 assert!(
@@ -478,7 +480,7 @@ mod tests {
     #[test]
     fn the_setup_refusal_keeps_the_connection_open() {
         // deploy closes, setup does not. Making these uniform would be a contract change.
-        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        let r = Reply::forbidden_setup("2000-01-01T00:00:00.000Z");
         assert!(!r.headers().iter().any(|(n, _)| *n == "Connection"));
     }
 
@@ -494,7 +496,7 @@ mod tests {
 
     #[test]
     fn head_gets_the_headers_and_no_body() {
-        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        let r = Reply::forbidden_setup("2000-01-01T00:00:00.000Z");
         assert_eq!(r.body_for(Method::Get), r.body.as_slice());
         assert_eq!(r.body_for(Method::Head), b"");
         // Content-Length is still the body's length, not zero.
@@ -527,7 +529,7 @@ mod tests {
             Reply::forbidden_json(),
             Reply::forbidden_text(),
             Reply::forbidden_static(),
-            Reply::forbidden_setup("2026-12-27T00:00:00.000Z"),
+            Reply::forbidden_setup("2000-01-01T00:00:00.000Z"),
         ] {
             for m in [Method::Get, Method::Head] {
                 assert!(into_response(&r, m).headers().get("allow").is_none());
@@ -537,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_head_response_keeps_the_headers_and_drops_the_body() {
-        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        let r = Reply::forbidden_setup("2000-01-01T00:00:00.000Z");
         let res = into_response(&r, Method::Head);
         assert_eq!(res.headers()["content-length"], "76");
         assert!(res.body().is_empty());
