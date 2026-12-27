@@ -108,10 +108,10 @@ pub fn normalise_host(raw: &str) -> String {
     raw.split(':').next().unwrap_or("").to_ascii_lowercase()
 }
 
-/// A trailing slash is the only normalisation.
+/// A trailing slash is the only normalisation
 fn normalise_path(path: &str) -> &str {
     match path.strip_suffix('/') {
-        // Never the root itself. root must stay "/" rather than collapse to empty.
+        // Never the root itself. root must stay "/"
         Some(stripped) if !stripped.is_empty() => stripped,
         _ => path,
     }
@@ -195,6 +195,7 @@ impl Reply {
         }
     }
 }
+
 #[must_use]
 pub fn into_response(reply: &Reply, method: Method) -> hyper::Response<bytes::Bytes> {
     let mut builder = hyper::Response::builder().status(reply.status);
@@ -206,8 +207,32 @@ pub fn into_response(reply: &Reply, method: Method) -> hyper::Response<bytes::By
         .expect("reply headers are valid by construction")
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub header_read_timeout: std::time::Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            header_read_timeout: std::time::Duration::from_secs(60),
+        }
+    }
+}
+
 pub async fn serve<F>(listener: tokio::net::TcpListener, table: Table, answer: F)
 where
+    F: Fn(Decision, Method) -> Reply + Send + Sync + 'static,
+{
+    serve_with(listener, table, answer, Limits::default()).await;
+}
+
+pub async fn serve_with<F>(
+    listener: tokio::net::TcpListener,
+    table: Table,
+    answer: F,
+    limits: Limits,
+) where
     F: Fn(Decision, Method) -> Reply + Send + Sync + 'static,
 {
     use std::sync::Arc;
@@ -216,7 +241,6 @@ where
     let answer = Arc::new(answer);
 
     loop {
-        // An accept failure is the connection's problem.
         let Ok((stream, _)) = listener.accept().await else {
             continue;
         };
@@ -246,9 +270,11 @@ where
                         )
                     }
                 });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(limits.header_read_timeout);
+            let _ = builder.serve_connection(io, service).await;
         });
     }
 }
@@ -538,7 +564,7 @@ mod tests {
         }));
         addr
     }
-    
+
     async fn raw(addr: std::net::SocketAddr, request: &str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
@@ -594,5 +620,35 @@ mod tests {
         assert!(res.starts_with("HTTP/1.1 200 OK"), "got: {res}");
         assert!(res.contains("content-length: 2"), "got: {res}");
         assert!(!res.ends_with("ok"), "body was sent for HEAD: {res}");
+    }
+    #[tokio::test]
+    async fn hyper_answers_malformed_requests_itself() {
+        let addr = serving(Table::new("deploy.tuxblox.net").get("/history", "history")).await;
+        let res = raw(
+            addr,
+            "GET /history HTTP/9.9\r\nHost: deploy.tuxblox.net\r\n\r\n",
+        )
+        .await;
+        assert!(res.starts_with("HTTP/1.1 400"), "got: {res}");
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_sends_nothing_is_dropped() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let limits = Limits {
+            header_read_timeout: std::time::Duration::from_millis(150),
+        };
+        tokio::spawn(serve_with(
+            listener,
+            Table::new("deploy.tuxblox.net").get("/history", "history"),
+            |_, _| Reply::forbidden_json(),
+            limits,
+        ));
+        let res = raw(addr, "").await;
+        assert!(
+            res.is_empty() || res.starts_with("HTTP/1.1 4"),
+            "got: {res}"
+        );
     }
 }
