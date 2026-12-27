@@ -6,6 +6,8 @@
 //! deployment table means only the one everybody already knows about.
 
 #![allow(clippy::doc_markdown)]
+#![allow(clippy::missing_errors_doc)]
+#![allow(clippy::missing_panics_doc)]
 
 use std::collections::BTreeMap;
 use std::path::Path;
