@@ -239,38 +239,90 @@ pub async fn serve_with<F>(
 ) where
     F: Fn(Decision, Method) -> Reply + Send + Sync + 'static,
 {
+    serve_raw(
+        listener,
+        move |incoming: &Incoming<'_>| {
+            let decision = table.decide(incoming.raw_method, incoming.path, incoming.host);
+            answer(decision, incoming.method.unwrap_or(Method::Get))
+        },
+        limits,
+    )
+    .await;
+}
+
+/// A request, before any routing decision.
+#[derive(Debug, Clone, Copy)]
+pub struct Incoming<'a> {
+    /// None for a method this server does not speak.
+    pub method: Option<Method>,
+    pub raw_method: &'a str,
+    pub path: &'a str,
+    pub query: &'a str,
+    /// Already port-stripped and lowercased.
+    pub host: &'a str,
+    pub user_agent: &'a str,
+    pub real_ip: Option<&'a str>,
+}
+
+/// Serves with no route table, for hosts whose reply is not an allowlist decision.
+pub async fn serve_raw<F>(listener: tokio::net::TcpListener, handler: F, limits: Limits)
+where
+    F: Fn(&Incoming<'_>) -> Reply + Send + Sync + 'static,
+{
     use std::sync::Arc;
 
-    let table = Arc::new(table);
-    let answer = Arc::new(answer);
+    let handler = Arc::new(handler);
 
     loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            continue;
+        let (stream, _) = match listener.accept().await {
+            Ok(pair) => pair,
+            Err(e) if is_per_connection(&e) => continue,
+            Err(_) => {
+                // Retrying at once would spin a core.
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                continue;
+            }
         };
-        let table = Arc::clone(&table);
-        let answer = Arc::clone(&answer);
+        let handler = Arc::clone(&handler);
 
         tokio::spawn(async move {
             let io = hyper_util::rt::TokioIo::new(stream);
             let service =
                 hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                    let table = Arc::clone(&table);
-                    let answer = Arc::clone(&answer);
+                    let handler = Arc::clone(&handler);
                     async move {
                         let raw_method = req.method().as_str().to_owned();
-                        let host = req
+                        let header = |name| {
+                            req.headers()
+                                .get(name)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or_default()
+                                .to_owned()
+                        };
+                        let host = normalise_host(&header(hyper::header::HOST));
+                        let user_agent = header(hyper::header::USER_AGENT);
+                        let real_ip = req
                             .headers()
-                            .get(hyper::header::HOST)
-                            .and_then(|h| h.to_str().ok())
-                            .unwrap_or_default()
-                            .to_owned();
-                        let decision = table.decide(&raw_method, req.uri().path(), &host);
-                        // Although GET and HEAD are treated the same, HEAD should contain no body.
-                        let method = Method::parse(&raw_method).unwrap_or(Method::Get);
-                        let reply = answer(decision, method);
+                            .get("x-real-ip")
+                            .and_then(|v| v.to_str().ok())
+                            .map(ToOwned::to_owned);
+                        let path = req.uri().path().to_owned();
+                        let query = req.uri().query().unwrap_or_default().to_owned();
+                        let method = Method::parse(&raw_method);
+                        // Only HEAD withholds a body.
+                        let body_rule = method.unwrap_or(Method::Get);
+
+                        let reply = handler(&Incoming {
+                            method,
+                            raw_method: &raw_method,
+                            path: &path,
+                            query: &query,
+                            host: &host,
+                            user_agent: &user_agent,
+                            real_ip: real_ip.as_deref(),
+                        });
                         Ok::<_, std::convert::Infallible>(
-                            into_response(&reply, method).map(http_body_util::Full::new),
+                            into_response(&reply, body_rule).map(http_body_util::Full::new),
                         )
                     }
                 });
@@ -281,6 +333,15 @@ pub async fn serve_with<F>(
             let _ = builder.serve_connection(io, service).await;
         });
     }
+}
+
+/// True when the listener itself is still healthy.
+fn is_per_connection(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::{ConnectionAborted, ConnectionRefused, ConnectionReset, Interrupted};
+    matches!(
+        e.kind(),
+        ConnectionAborted | ConnectionReset | ConnectionRefused | Interrupted
+    )
 }
 
 #[cfg(test)]
@@ -576,6 +637,62 @@ mod tests {
         let mut buf = Vec::new();
         s.read_to_end(&mut buf).await.unwrap();
         String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_raw_host_can_answer_a_405_that_the_table_cannot() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve_raw(
+            listener,
+            |r: &Incoming<'_>| {
+                if r.host != "geo.tuxblox.net" {
+                    return Reply::forbidden_text();
+                }
+                if !matches!(r.method, Some(Method::Get | Method::Head)) {
+                    return Reply {
+                        status: 405,
+                        content_type: "text/plain; charset=utf-8",
+                        body: b"405 Method Not Allowed".to_vec(),
+                        cache_control: None,
+                        connection_close: false,
+                    };
+                }
+                Reply {
+                    status: 200,
+                    content_type: "application/json; charset=utf-8",
+                    body: format!("{{\"path\":\"{}\"}}", r.path).into_bytes(),
+                    cache_control: Some("public, max-age=86400"),
+                    connection_close: false,
+                }
+            },
+            Limits::default(),
+        ));
+
+        let res = raw(
+            addr,
+            "DELETE /1.1.1.1 HTTP/1.1\r\nHost: geo.tuxblox.net\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(res.starts_with("HTTP/1.1 405"), "got: {res}");
+
+        let res = raw(
+            addr,
+            "GET /1.1.1.1 HTTP/1.1\r\nHost: geo.tuxblox.net\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(
+            res.contains("cache-control: public, max-age=86400"),
+            "got: {res}"
+        );
+        assert!(res.ends_with(r#"{"path":"/1.1.1.1"}"#), "got: {res}");
+
+        let res = raw(
+            addr,
+            "GET /1.1.1.1 HTTP/1.1\r\nHost: elsewhere.invalid\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(res.starts_with("HTTP/1.1 403"), "got: {res}");
     }
 
     #[tokio::test]
