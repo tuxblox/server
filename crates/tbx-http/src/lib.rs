@@ -195,23 +195,62 @@ impl Reply {
         }
     }
 }
-
-/// A reply as an HTTP response. The body is returned as bytes rather than a hyper body so
-/// this stays a pure function; the serving layer wraps it.
-///
-/// # Panics
-/// Never in practice: every header here is built from static strings and a decimal length.
 #[must_use]
 pub fn into_response(reply: &Reply, method: Method) -> hyper::Response<bytes::Bytes> {
     let mut builder = hyper::Response::builder().status(reply.status);
     for (name, value) in reply.headers() {
         builder = builder.header(name, value);
     }
-    // Every name and value here is produced by this module from static strings and a
-    // decimal length, so there is nothing a caller can pass that makes this fail.
     builder
         .body(bytes::Bytes::copy_from_slice(reply.body_for(method)))
         .expect("reply headers are valid by construction")
+}
+
+pub async fn serve<F>(listener: tokio::net::TcpListener, table: Table, answer: F)
+where
+    F: Fn(Decision, Method) -> Reply + Send + Sync + 'static,
+{
+    use std::sync::Arc;
+
+    let table = Arc::new(table);
+    let answer = Arc::new(answer);
+
+    loop {
+        // An accept failure is the connection's problem.
+        let Ok((stream, _)) = listener.accept().await else {
+            continue;
+        };
+        let table = Arc::clone(&table);
+        let answer = Arc::clone(&answer);
+
+        tokio::spawn(async move {
+            let io = hyper_util::rt::TokioIo::new(stream);
+            let service =
+                hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                    let table = Arc::clone(&table);
+                    let answer = Arc::clone(&answer);
+                    async move {
+                        let raw_method = req.method().as_str().to_owned();
+                        let host = req
+                            .headers()
+                            .get(hyper::header::HOST)
+                            .and_then(|h| h.to_str().ok())
+                            .unwrap_or_default()
+                            .to_owned();
+                        let decision = table.decide(&raw_method, req.uri().path(), &host);
+                        // Although GET and HEAD are treated the same, HEAD should contain no body.
+                        let method = Method::parse(&raw_method).unwrap_or(Method::Get);
+                        let reply = answer(decision, method);
+                        Ok::<_, std::convert::Infallible>(
+                            into_response(&reply, method).map(http_body_util::Full::new),
+                        )
+                    }
+                });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, service)
+                .await;
+        });
+    }
 }
 
 #[cfg(test)]
@@ -482,5 +521,78 @@ mod tests {
     fn a_reply_without_a_cache_policy_sets_no_cache_header() {
         let res = into_response(&Reply::forbidden_text(), Method::Get);
         assert!(res.headers().get("cache-control").is_none());
+    }
+
+    async fn serving(table: Table) -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(serve(listener, table, |d, _| match d {
+            Decision::Forbidden => Reply::forbidden_json(),
+            Decision::Route(_) => Reply {
+                status: 200,
+                content_type: "text/plain; charset=utf-8",
+                body: b"ok".to_vec(),
+                cache_control: None,
+                connection_close: false,
+            },
+        }));
+        addr
+    }
+    
+    async fn raw(addr: std::net::SocketAddr, request: &str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+        s.write_all(request.as_bytes()).await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn an_unknown_path_is_refused_over_a_real_socket() {
+        let addr = serving(Table::new("deploy.tuxblox.net").get("/history", "history")).await;
+        let res = raw(
+            addr,
+            "GET /nope HTTP/1.1\r\nHost: deploy.tuxblox.net\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(res.starts_with("HTTP/1.1 403 Forbidden"), "got: {res}");
+        assert!(
+            res.contains(r#"{"error":403,"message":"Forbidden"}"#),
+            "got: {res}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wrong_method_is_refused_without_an_allow_header() {
+        let addr = serving(Table::new("deploy.tuxblox.net").get("/history", "history")).await;
+        let res = raw(addr, "POST /history HTTP/1.1\r\nHost: deploy.tuxblox.net\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        assert!(res.starts_with("HTTP/1.1 403 Forbidden"), "got: {res}");
+        assert!(!res.to_lowercase().contains("allow:"), "got: {res}");
+    }
+
+    #[tokio::test]
+    async fn an_allowed_request_is_answered() {
+        let addr = serving(Table::new("deploy.tuxblox.net").get("/history", "history")).await;
+        let res = raw(
+            addr,
+            "GET /history HTTP/1.1\r\nHost: deploy.tuxblox.net\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(res.starts_with("HTTP/1.1 200 OK"), "got: {res}");
+        assert!(res.ends_with("ok"), "got: {res}");
+    }
+
+    #[tokio::test]
+    async fn a_head_request_gets_the_headers_and_no_body() {
+        let addr = serving(Table::new("deploy.tuxblox.net").get("/history", "history")).await;
+        let res = raw(
+            addr,
+            "HEAD /history HTTP/1.1\r\nHost: deploy.tuxblox.net\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert!(res.starts_with("HTTP/1.1 200 OK"), "got: {res}");
+        assert!(res.contains("content-length: 2"), "got: {res}");
+        assert!(!res.ends_with("ok"), "body was sent for HEAD: {res}");
     }
 }
