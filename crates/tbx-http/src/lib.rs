@@ -196,6 +196,24 @@ impl Reply {
     }
 }
 
+/// A reply as an HTTP response. The body is returned as bytes rather than a hyper body so
+/// this stays a pure function; the serving layer wraps it.
+///
+/// # Panics
+/// Never in practice: every header here is built from static strings and a decimal length.
+#[must_use]
+pub fn into_response(reply: &Reply, method: Method) -> hyper::Response<bytes::Bytes> {
+    let mut builder = hyper::Response::builder().status(reply.status);
+    for (name, value) in reply.headers() {
+        builder = builder.header(name, value);
+    }
+    // Every name and value here is produced by this module from static strings and a
+    // decimal length, so there is nothing a caller can pass that makes this fail.
+    builder
+        .body(bytes::Bytes::copy_from_slice(reply.body_for(method)))
+        .expect("reply headers are valid by construction")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -420,5 +438,49 @@ mod tests {
                 .iter()
                 .any(|(n, v)| *n == "Content-Length" && v == "76")
         );
+    }
+
+    #[test]
+    fn the_response_carries_the_status_and_headers() {
+        let res = into_response(&Reply::forbidden_json(), Method::Get);
+        assert_eq!(res.status().as_u16(), 403);
+        assert_eq!(
+            res.headers()["content-type"],
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(res.headers()["content-length"], "35");
+        assert_eq!(res.headers()["connection"], "close");
+        assert_eq!(
+            res.body().as_ref(),
+            br#"{"error":403,"message":"Forbidden"}"#
+        );
+    }
+
+    #[test]
+    fn a_response_never_carries_an_allow_header() {
+        for r in [
+            Reply::forbidden_json(),
+            Reply::forbidden_text(),
+            Reply::forbidden_static(),
+            Reply::forbidden_setup("2026-12-27T00:00:00.000Z"),
+        ] {
+            for m in [Method::Get, Method::Head] {
+                assert!(into_response(&r, m).headers().get("allow").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_head_response_keeps_the_headers_and_drops_the_body() {
+        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        let res = into_response(&r, Method::Head);
+        assert_eq!(res.headers()["content-length"], "76");
+        assert!(res.body().is_empty());
+    }
+
+    #[test]
+    fn a_reply_without_a_cache_policy_sets_no_cache_header() {
+        let res = into_response(&Reply::forbidden_text(), Method::Get);
+        assert!(res.headers().get("cache-control").is_none());
     }
 }
