@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tbx-http", "crates/tbx-log", "crates/tbx-paths", "crates/tbx-parity"]
+members = ["crates/tbx-http", "crates/tbx-log", "crates/tbx-paths", "crates/tbx-parity", "crates/tbx-private"]
 
 [workspace.package]
 version = "3.0.0"

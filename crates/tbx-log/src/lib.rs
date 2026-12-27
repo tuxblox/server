@@ -78,7 +78,7 @@ impl Buffer {
     pub fn is_empty(&self) -> bool {
         self.lines.is_empty()
     }
-    
+
     pub fn take(&mut self) -> Option<String> {
         if self.lines.is_empty() {
             return None;

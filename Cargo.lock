@@ -198,6 +198,13 @@ dependencies = [
 [[package]]
 name = "tbx-paths"
 version = "3.0.0"
+dependencies = [
+ "tbx-private",
+]
+
+[[package]]
+name = "tbx-private"
+version = "3.0.0"
 
 [[package]]
 name = "tokio"

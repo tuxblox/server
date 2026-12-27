@@ -69,51 +69,78 @@ impl Paths {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use tbx_private::Settings;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Instance {
-    pub name: &'static str,
+    pub name: String,
     pub setup_port: u16,
     pub deploy_port: u16,
-    pub setup_host: &'static str,
-    pub deploy_host: &'static str,
+    pub setup_host: String,
+    pub deploy_host: String,
 }
 
-const PRODUCTION: Instance = Instance {
-    name: "production",
-    setup_port: 7007,
-    deploy_port: 7006,
-    setup_host: "setup.tuxblox.net",
-    deploy_host: "deploy.tuxblox.net",
-};
+#[must_use]
+pub fn production() -> Instance {
+    Instance {
+        name: "production".to_owned(),
+        setup_port: 7007,
+        deploy_port: 7006,
+        setup_host: "setup.tuxblox.net".to_owned(),
+        deploy_host: "deploy.tuxblox.net".to_owned(),
+    }
+}
 
-const DEV1: Instance = Instance {
-    name: "dev1",
-    setup_port: 7017,
-    deploy_port: 7016,
-    setup_host: "setup.devcdn1.tuxblox.net",
-    deploy_host: "deploy.devcdn1.tuxblox.net",
-};
+#[must_use]
+pub fn instances(settings: &Settings) -> Vec<Instance> {
+    let mut out = vec![production()];
+    for entry in settings.group("instance") {
+        let (Some(name), Some(setup_host), Some(deploy_host)) = (
+            entry.get("name"),
+            entry.get("setup_host"),
+            entry.get("deploy_host"),
+        ) else {
+            continue;
+        };
+        let (Some(Ok(setup_port)), Some(Ok(deploy_port))) = (
+            entry.get("setup_port").map(|p| p.parse::<u16>()),
+            entry.get("deploy_port").map(|p| p.parse::<u16>()),
+        ) else {
+            continue;
+        };
+        if name == "production" {
+            continue;
+        }
+        out.push(Instance {
+            name: name.clone(),
+            setup_port,
+            deploy_port,
+            setup_host: setup_host.clone(),
+            deploy_host: deploy_host.clone(),
+        });
+    }
+    out
+}
 
-pub const INSTANCES: [Instance; 2] = [PRODUCTION, DEV1];
-
-pub fn instance(name: &str) -> Result<Instance, String> {
-    INSTANCES
+pub fn resolve(name: &str, settings: &Settings) -> Result<Instance, String> {
+    let known = instances(settings);
+    known
         .iter()
         .find(|i| i.name == name)
-        .copied()
+        .cloned()
         .ok_or_else(|| {
-            let known: Vec<&str> = INSTANCES.iter().map(|i| i.name).collect();
+            let names: Vec<&str> = known.iter().map(|i| i.name.as_str()).collect();
             format!(
                 "TUXBLOX_INSTANCE must be one of {} (got \"{name}\")",
-                known.join(", ")
+                names.join(", ")
             )
         })
 }
 
-pub fn instance_from_env() -> Result<Instance, String> {
+pub fn instance_from_env(settings: &Settings) -> Result<Instance, String> {
     match std::env::var("TUXBLOX_INSTANCE") {
-        Ok(name) if !name.is_empty() => instance(&name),
-        _ => Ok(PRODUCTION),
+        Ok(name) if !name.is_empty() => resolve(&name, settings),
+        _ => Ok(production()),
     }
 }
 
@@ -178,10 +205,43 @@ mod tests {
         );
     }
 
+    fn with_a_dev_entry() -> Settings {
+        Settings::parse(
+            "instance.0.name = devN\n\
+             instance.0.setup_port = 9001\n\
+             instance.0.deploy_port = 9002\n\
+             instance.0.setup_host = setup.example.invalid\n\
+             instance.0.deploy_host = deploy.example.invalid\n",
+        )
+    }
+
     #[test]
-    fn production_and_dev1_share_no_port_or_host() {
-        let p = instance("production").unwrap();
-        let d = instance("dev1").unwrap();
+    fn with_no_private_file_only_production_exists() {
+        let found = instances(&Settings::default());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "production");
+    }
+
+    #[test]
+    fn production_keeps_the_ports_the_edge_proxies_to() {
+        let p = production();
+        assert_eq!(p.setup_port, 7007);
+        assert_eq!(p.deploy_port, 7006);
+    }
+
+    #[test]
+    fn a_private_file_adds_a_deployment_without_touching_production() {
+        let found = instances(&with_a_dev_entry());
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0], production());
+        assert_eq!(found[1].name, "devN");
+        assert_eq!(found[1].setup_port, 9001);
+    }
+
+    #[test]
+    fn an_added_deployment_shares_no_port_or_host_with_production() {
+        let found = instances(&with_a_dev_entry());
+        let (p, d) = (&found[0], &found[1]);
         assert_ne!(p.setup_port, d.setup_port);
         assert_ne!(p.deploy_port, d.deploy_port);
         assert_ne!(p.setup_host, d.setup_host);
@@ -189,28 +249,56 @@ mod tests {
     }
 
     #[test]
-    fn the_development_ports_sit_outside_the_production_range() {
-        let d = instance("dev1").unwrap();
-        for port in [d.setup_port, d.deploy_port] {
-            assert!(
-                !(6999..=7010).contains(&port),
-                "{port} is inside the cleared range"
-            );
-        }
+    fn an_entry_missing_a_field_is_skipped_rather_than_half_built() {
+        let s = Settings::parse("instance.0.name = half\ninstance.0.setup_port = 9001\n");
+        assert_eq!(
+            instances(&s).len(),
+            1,
+            "a half-built deployment was accepted"
+        );
     }
 
     #[test]
-    fn production_keeps_the_ports_the_edge_proxies_to() {
-        let p = instance("production").unwrap();
-        assert_eq!(p.setup_port, 7007);
-        assert_eq!(p.deploy_port, 7006);
+    fn an_entry_with_hosts_but_no_port_is_skipped() {
+        let s = Settings::parse(
+            "instance.0.name = portless\n\
+             instance.0.setup_host = a.invalid\n\
+             instance.0.deploy_host = b.invalid\n",
+        );
+        assert_eq!(instances(&s).len(), 1, "an entry with no port was accepted");
+    }
+
+    #[test]
+    fn an_unparseable_port_is_skipped() {
+        let s = Settings::parse(
+            "instance.0.name = bad\n\
+             instance.0.setup_port = seven\n\
+             instance.0.deploy_port = 9002\n\
+             instance.0.setup_host = a.invalid\n\
+             instance.0.deploy_host = b.invalid\n",
+        );
+        assert_eq!(instances(&s).len(), 1);
+    }
+
+    #[test]
+    fn the_private_file_cannot_redefine_production() {
+        let s = Settings::parse(
+            "instance.0.name = production\n\
+             instance.0.setup_port = 1\n\
+             instance.0.deploy_port = 2\n\
+             instance.0.setup_host = evil.invalid\n\
+             instance.0.deploy_host = evil.invalid\n",
+        );
+        let found = instances(&s);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], production());
     }
 
     #[test]
     fn an_unknown_instance_is_an_error_naming_the_choices() {
-        let e = instance("prodcution").unwrap_err();
+        let e = resolve("prodcution", &with_a_dev_entry()).unwrap_err();
         assert!(e.contains("production"), "{e}");
-        assert!(e.contains("dev1"), "{e}");
+        assert!(e.contains("devN"), "{e}");
         assert!(e.contains("prodcution"), "{e}");
     }
 }
