@@ -7,6 +7,8 @@ pub enum Decision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
     Get,
+    /// HEAD is always accepted where GET is also accepted.
+    Head,
     Post,
     Put,
 }
@@ -15,11 +17,19 @@ impl Method {
     #[must_use]
     pub fn parse(raw: &str) -> Option<Method> {
         match raw {
-            // HEAD has the same response as GET for all endpoints.
-            "GET" | "HEAD" => Some(Method::Get),
+            "GET" => Some(Method::Get),
+            "HEAD" => Some(Method::Head),
             "POST" => Some(Method::Post),
             "PUT" => Some(Method::Put),
             _ => None,
+        }
+    }
+
+    /// HEAD routes as GET
+    fn routes_as(self) -> Method {
+        match self {
+            Method::Head => Method::Get,
+            other => other,
         }
     }
 }
@@ -38,30 +48,52 @@ pub struct Table {
 impl Table {
     #[must_use]
     pub fn new(host: &'static str) -> Self {
-        Table { host, allows: Vec::new() }
+        Table {
+            host,
+            allows: Vec::new(),
+        }
     }
 
     #[must_use]
     pub fn get(mut self, path: &'static str, handler: &'static str) -> Self {
-        self.allows.push(Allow { method: Method::Get, path, handler });
+        self.allows.push(Allow {
+            method: Method::Get,
+            path,
+            handler,
+        });
         self
     }
 
     #[must_use]
     pub fn post(mut self, path: &'static str, handler: &'static str) -> Self {
-        self.allows.push(Allow { method: Method::Post, path, handler });
+        self.allows.push(Allow {
+            method: Method::Post,
+            path,
+            handler,
+        });
+        self
+    }
+
+    #[must_use]
+    pub fn put(mut self, path: &'static str, handler: &'static str) -> Self {
+        self.allows.push(Allow {
+            method: Method::Put,
+            path,
+            handler,
+        });
         self
     }
 
     #[must_use]
     pub fn decide(&self, method: &str, path: &str, host: &str) -> Decision {
-        if host != self.host {
+        if normalise_host(host) != self.host {
             return Decision::Forbidden;
         }
         let Some(method) = Method::parse(method) else {
             return Decision::Forbidden;
         };
-        let path = normalise(path);
+        let method = method.routes_as();
+        let path = normalise_path(path);
         for allow in &self.allows {
             if allow.path == path && allow.method == method {
                 return Decision::Route(allow.handler);
@@ -71,11 +103,96 @@ impl Table {
     }
 }
 
-/// A trailing slash is the only normalisation ("/history/" is "/history").
-fn normalise(path: &str) -> &str {
+#[must_use]
+pub fn normalise_host(raw: &str) -> String {
+    raw.split(':').next().unwrap_or("").to_ascii_lowercase()
+}
+
+/// A trailing slash is the only normalisation.
+fn normalise_path(path: &str) -> &str {
     match path.strip_suffix('/') {
+        // Never the root itself. root must stay "/" rather than collapse to empty.
         Some(stripped) if !stripped.is_empty() => stripped,
         _ => path,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Reply {
+    pub status: u16,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+    pub cache_control: Option<&'static str>,
+    pub connection_close: bool,
+}
+
+impl Reply {
+    #[must_use]
+    pub fn forbidden_json() -> Reply {
+        Reply {
+            status: 403,
+            content_type: "application/json; charset=utf-8",
+            body: br#"{"error":403,"message":"Forbidden"}"#.to_vec(),
+            cache_control: None,
+            connection_close: true,
+        }
+    }
+
+    #[must_use]
+    pub fn forbidden_setup(now_utc: &str) -> Reply {
+        Reply {
+            status: 403,
+            content_type: "application/json; charset=utf-8",
+            body: format!(r#"{{"success":false,"reason":"Forbidden","cacheUTC":"{now_utc}"}}"#)
+                .into_bytes(),
+            cache_control: None,
+            connection_close: false,
+        }
+    }
+
+    #[must_use]
+    pub fn forbidden_text() -> Reply {
+        Reply {
+            status: 403,
+            content_type: "text/plain; charset=utf-8",
+            body: b"403 Forbidden".to_vec(),
+            cache_control: None,
+            connection_close: false,
+        }
+    }
+
+    #[must_use]
+    pub fn forbidden_static() -> Reply {
+        Reply {
+            status: 403,
+            content_type: "text/plain",
+            body: b"403 Forbidden".to_vec(),
+            cache_control: None,
+            connection_close: false,
+        }
+    }
+
+    #[must_use]
+    pub fn headers(&self) -> Vec<(&'static str, String)> {
+        let mut h = vec![
+            ("Content-Type", self.content_type.to_string()),
+            ("Content-Length", self.body.len().to_string()),
+        ];
+        if let Some(cache) = self.cache_control {
+            h.push(("Cache-Control", cache.to_string()));
+        }
+        if self.connection_close {
+            h.push(("Connection", "close".to_string()));
+        }
+        h
+    }
+
+    #[must_use]
+    pub fn body_for(&self, method: Method) -> &[u8] {
+        match method {
+            Method::Head => &[],
+            _ => &self.body,
+        }
     }
 }
 
@@ -94,56 +211,214 @@ mod tests {
     #[test]
     fn an_allowed_request_routes() {
         let t = deploy_table();
-        assert_eq!(t.decide("GET", "/history", "deploy.tuxblox.net"), Decision::Route("history"));
-        assert_eq!(t.decide("POST", "/v3/deploy-event", "deploy.tuxblox.net"),
-                   Decision::Route("deploy_event"));
+        assert_eq!(
+            t.decide("GET", "/history", "deploy.tuxblox.net"),
+            Decision::Route("history")
+        );
+        assert_eq!(
+            t.decide("POST", "/v3/deploy-event", "deploy.tuxblox.net"),
+            Decision::Route("deploy_event")
+        );
     }
 
     #[test]
     fn head_is_accepted_wherever_get_is() {
         let t = deploy_table();
-        assert_eq!(t.decide("HEAD", "/history", "deploy.tuxblox.net"), Decision::Route("history"));
+        assert_eq!(
+            t.decide("HEAD", "/history", "deploy.tuxblox.net"),
+            Decision::Route("history")
+        );
     }
 
     #[test]
     fn a_trailing_slash_is_the_only_normalisation() {
         let t = deploy_table();
-        assert_eq!(t.decide("GET", "/history/", "deploy.tuxblox.net"), Decision::Route("history"));
-        // Not a general cleanup. A double slash is not this path.
-        assert_eq!(t.decide("GET", "//history", "deploy.tuxblox.net"), Decision::Forbidden);
+        assert_eq!(
+            t.decide("GET", "/history/", "deploy.tuxblox.net"),
+            Decision::Route("history")
+        );
+        assert_eq!(
+            t.decide("GET", "//history", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
     }
 
     #[test]
-    fn an_unknown_path_is_the_one_403() {
+    fn an_unknown_path_is_refused() {
         let t = deploy_table();
-        assert_eq!(t.decide("GET", "/nope", "deploy.tuxblox.net"), Decision::Forbidden);
+        assert_eq!(
+            t.decide("GET", "/nope", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
     }
 
     #[test]
-    fn a_child_of_a_real_path_is_the_one_403() {
+    fn a_child_of_a_real_path_is_refused() {
         let t = deploy_table();
-        assert_eq!(t.decide("GET", "/history/2026", "deploy.tuxblox.net"), Decision::Forbidden);
-        assert_eq!(t.decide("GET", "/v3/health/live", "deploy.tuxblox.net"), Decision::Forbidden);
+        assert_eq!(
+            t.decide("GET", "/history/2026", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
+        assert_eq!(
+            t.decide("GET", "/v3/health/live", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
     }
 
     #[test]
-    fn a_real_path_with_the_wrong_method_is_the_one_403_not_a_405() {
+    fn a_real_path_with_the_wrong_method_is_refused_not_a_405() {
         let t = deploy_table();
         // axum answers 405 here and attaches Allow. Both say the path exists.
-        assert_eq!(t.decide("POST", "/history", "deploy.tuxblox.net"), Decision::Forbidden);
-        assert_eq!(t.decide("GET", "/v3/deploy-version", "deploy.tuxblox.net"), Decision::Forbidden);
+        assert_eq!(
+            t.decide("POST", "/history", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
+        assert_eq!(
+            t.decide("GET", "/v3/deploy-version", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
     }
 
     #[test]
-    fn a_host_that_is_not_this_service_is_the_one_403() {
+    fn a_host_that_is_not_this_service_is_refused() {
         let t = deploy_table();
-        assert_eq!(t.decide("GET", "/history", "setup.tuxblox.net"), Decision::Forbidden);
-        assert_eq!(t.decide("GET", "/history", "example.com"), Decision::Forbidden);
+        assert_eq!(
+            t.decide("GET", "/history", "setup.tuxblox.net"),
+            Decision::Forbidden
+        );
+        assert_eq!(
+            t.decide("GET", "/history", "example.com"),
+            Decision::Forbidden
+        );
     }
 
     #[test]
-    fn a_method_this_host_does_not_speak_is_the_one_403() {
+    fn a_method_this_host_does_not_speak_is_refused() {
         let t = deploy_table();
-        assert_eq!(t.decide("DELETE", "/history", "deploy.tuxblox.net"), Decision::Forbidden);
+        assert_eq!(
+            t.decide("DELETE", "/history", "deploy.tuxblox.net"),
+            Decision::Forbidden
+        );
+    }
+
+    #[test]
+    fn a_port_suffix_is_not_a_different_host() {
+        let t = deploy_table();
+        assert_eq!(
+            t.decide("GET", "/history", "deploy.tuxblox.net:443"),
+            Decision::Route("history")
+        );
+    }
+
+    #[test]
+    fn host_matching_ignores_case() {
+        let t = deploy_table();
+        assert_eq!(
+            t.decide("GET", "/history", "DEPLOY.TuxBlox.NET"),
+            Decision::Route("history")
+        );
+    }
+
+    #[test]
+    fn a_missing_host_is_refused() {
+        let t = deploy_table();
+        assert_eq!(t.decide("GET", "/history", ""), Decision::Forbidden);
+    }
+
+    #[test]
+    fn each_host_refuses_in_its_own_shape() {
+        assert_eq!(
+            Reply::forbidden_json().body,
+            br#"{"error":403,"message":"Forbidden"}"#.to_vec()
+        );
+        assert_eq!(
+            Reply::forbidden_json().content_type,
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            Reply::forbidden_text().content_type,
+            "text/plain; charset=utf-8"
+        );
+        assert_eq!(Reply::forbidden_static().content_type, "text/plain");
+        assert_eq!(Reply::forbidden_static().body, b"403 Forbidden".to_vec());
+    }
+
+    #[test]
+    fn every_refusal_is_a_403() {
+        for r in [
+            Reply::forbidden_json(),
+            Reply::forbidden_text(),
+            Reply::forbidden_static(),
+            Reply::forbidden_setup("2026-12-27T00:00:00.000Z"),
+        ] {
+            assert_eq!(r.status, 403);
+        }
+    }
+
+    #[test]
+    fn the_setup_refusal_carries_its_timestamp() {
+        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        assert_eq!(
+            r.body,
+            br#"{"success":false,"reason":"Forbidden","cacheUTC":"2026-12-27T12:00:00.000Z"}"#
+                .to_vec()
+        );
+    }
+
+    #[test]
+    fn no_reply_can_carry_an_allow_header() {
+        for r in [
+            Reply::forbidden_json(),
+            Reply::forbidden_text(),
+            Reply::forbidden_static(),
+            Reply::forbidden_setup("2026-12-27T00:00:00.000Z"),
+        ] {
+            for (name, _) in r.headers() {
+                assert!(
+                    !name.eq_ignore_ascii_case("allow"),
+                    "a refusal carrying Allow says the path exists"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_refusal_closes_the_connection() {
+        let r = Reply::forbidden_json();
+        assert!(
+            r.headers()
+                .iter()
+                .any(|(n, v)| *n == "Connection" && v == "close")
+        );
+    }
+
+    #[test]
+    fn the_setup_refusal_keeps_the_connection_open() {
+        // deploy closes, setup does not. Making these uniform would be a contract change.
+        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        assert!(!r.headers().iter().any(|(n, _)| *n == "Connection"));
+    }
+
+    #[test]
+    fn content_length_is_the_body_length() {
+        let r = Reply::forbidden_json();
+        assert!(
+            r.headers()
+                .iter()
+                .any(|(n, v)| *n == "Content-Length" && v == "35")
+        );
+    }
+
+    #[test]
+    fn head_gets_the_headers_and_no_body() {
+        let r = Reply::forbidden_setup("2026-12-27T12:00:00.000Z");
+        assert_eq!(r.body_for(Method::Get), r.body.as_slice());
+        assert_eq!(r.body_for(Method::Head), b"");
+        // Content-Length is still the body's length, not zero.
+        assert!(
+            r.headers()
+                .iter()
+                .any(|(n, v)| *n == "Content-Length" && v == "76")
+        );
     }
 }

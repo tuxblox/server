@@ -17,3 +17,5 @@ target
 *.bak
 *.bak-*
 *.disabled
+
+.DS_Store
